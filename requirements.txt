@@ -1,0 +1,10 @@
+torch>=2.0.0
+lightning>=2.0.0
+mamba-ssm>=1.0.1
+causal-conv1d>=1.0.0
+hilbertcurve>=2.0.5
+numpy
+scipy
+matplotlib
+h5py
+huggingface_hub

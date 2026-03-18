@@ -1,0 +1,170 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import math
+
+# Pure PyTorch implementation of Mamba (S6) to ensure scientific accuracy on Windows/CPU
+class Mamba(nn.Module):
+    def __init__(self, d_model, d_state=16, d_conv=4, expand=2):
+        super().__init__()
+        self.d_model = d_model
+        self.d_state = d_state
+        self.d_conv = d_conv
+        self.expand = expand
+        self.d_inner = int(self.expand * self.d_model)
+
+        self.in_proj = nn.Linear(self.d_model, self.d_inner * 2, bias=False)
+
+        self.conv1d = nn.Conv1d(
+            in_channels=self.d_inner,
+            out_channels=self.d_inner,
+            bias=True,
+            kernel_size=d_conv,
+            groups=self.d_inner,
+            padding=d_conv - 1,
+        )
+
+        self.x_proj = nn.Linear(
+            self.d_inner, self.d_state * 2 + self.d_inner, bias=False
+        )
+        self.dt_proj = nn.Linear(self.d_inner, self.d_inner, bias=True)
+
+        # Initialize A
+        A = torch.arange(1, self.d_state + 1, dtype=torch.float32).repeat(self.d_inner, 1)
+        self.A_log = nn.Parameter(torch.log(A))
+        self.D = nn.Parameter(torch.ones(self.d_inner))
+
+        self.out_proj = nn.Linear(self.d_inner, self.d_model, bias=False)
+
+    def forward(self, x):
+        (b, l, d) = x.shape
+        
+        x_and_res = self.in_proj(x)  # [b, l, 2*d_inner]
+        (x, res) = x_and_res.split(self.d_inner, dim=-1)
+
+        x = x.transpose(1, 2)
+        x = self.conv1d(x)[:, :, :l]
+        x = x.transpose(1, 2)
+
+        x = F.silu(x)
+
+        y = self.selective_scan(x)
+
+        y = y * F.silu(res)
+        output = self.out_proj(y)
+
+        return output
+
+    def selective_scan(self, u):
+        (b, l, d) = u.shape
+        dt_bc = self.x_proj(u)  # [b, l, d_inner + 2*d_state]
+        dt, B, C = torch.split(dt_bc, [self.d_inner, self.d_state, self.d_state], dim=-1)
+
+        dt = F.softplus(self.dt_proj(dt))  # [b, l, d_inner]
+        
+        A = -torch.exp(self.A_log)  # [d_inner, d_state]
+        
+        # S6 Selective Scan (Pure PyTorch)
+        # We use a loop for the scan to ensure mathematical correctness on any device
+        # Note: In production this would be a custom CUDA kernel.
+        
+        h = torch.zeros(b, d, self.d_state, device=u.device)
+        ys = []
+        
+        for t in range(l):
+            dt_t = dt[:, t, :].unsqueeze(-1)  # [b, d, 1]
+            B_t = B[:, t, :].unsqueeze(1)    # [b, 1, d_state]
+            C_t = C[:, t, :].unsqueeze(-1)   # [b, d_state, 1]
+            
+            # Discretization
+            dA = torch.exp(dt_t * A)         # [b, d, d_state]
+            dB = dt_t * B_t                  # [b, d, d_state]
+            
+            # Update state
+            h = dA * h + dB * u[:, t, :].unsqueeze(-1)
+            
+            # Compute output
+            y_t = torch.matmul(h, C_t).squeeze(-1) # [b, d]
+            ys.append(y_t)
+            
+        y = torch.stack(ys, dim=1)  # [b, l, d]
+        y = y + u * self.D
+        
+        return y
+
+class GeoMambaBlock(nn.Module):
+    def __init__(self, d_model, d_state=16, d_conv=4, expand=2):
+        super().__init__()
+        # The Mamba block itself.
+        # We will feed it (features + metric_embedding).
+        # Actually, standard Mamba expects d_model input and outputs d_model.
+        # To make it "metric-aware" as per proposal:
+        # Delta = Softplus(Linear([x, sqrt(g_ii)]))
+        # The Mamba implementation internally does:
+        # x_and_res = self.in_proj(hidden_states)
+        # (x, res) = x_and_res.split(...)
+        # ...
+        # dt = self.dt_proj(x)
+        
+        # If we want to strictly follow the proposal, we should inject g_ii into 'x' before it enters Mamba.
+        # So we project [x_features, g_ii] -> d_model.
+        
+        self.mamba = Mamba(
+            d_model=d_model,
+            d_state=d_state,
+            d_conv=d_conv,
+            expand=expand
+        )
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x):
+        return self.mamba(x)
+
+class GeoMambaEncoder(nn.Module):
+    def __init__(self, input_dim, d_model, n_layers, d_state=16):
+        super().__init__()
+        
+        # Feature embedding: [x, y, z, fields] -> d_model - d_metric
+        # We reserve space for metric
+        self.metric_dim = 16 # Embedding size for metric
+        self.feature_dim = d_model - self.metric_dim
+        
+        self.input_proj = nn.Linear(input_dim, self.feature_dim)
+        self.metric_proj = nn.Linear(1, self.metric_dim) # Project scalar metric to vector
+        
+        self.layers = nn.ModuleList([
+            GeoMambaBlock(d_model=d_model, d_state=d_state)
+            for _ in range(n_layers)
+        ])
+        
+        self.norm_f = nn.LayerNorm(d_model)
+
+    def forward(self, x, metric):
+        """
+        Args:
+            x: [B, L, input_dim] (sorted features + coords)
+            metric: [B, L, 1] (sqrt(g_ii))
+        """
+        # Embed features
+        x_emb = self.input_proj(x) # [B, L, d_model - 16]
+        
+        # Embed metric
+        # We embed the scalar metric to a vector to make it more expressive
+        # and to affect the latent state more robustly.
+        m_emb = self.metric_proj(metric) # [B, L, 16]
+        
+        # Concatenate: This combined representation [h, m] is fed to Mamba.
+        # Inside Mamba, the 'dt_proj' (time-step projection) will see this combined vector.
+        # Thus: dt = Linear([h, m]) which is equivalent to Delta = Linear([x, g]) in the proposal.
+        hidden = torch.cat([x_emb, m_emb], dim=-1) # [B, L, d_model]
+        
+        for layer in self.layers:
+            # Residual connection is handled inside Mamba block usually or here?
+            # mamba_ssm.Mamba block does NOT have residual connection built-in for the whole block, 
+            # usually it's x + mamba(norm(x)).
+            residual = hidden
+            hidden = layer.norm(hidden)
+            hidden = layer(hidden)
+            hidden = residual + hidden
+            
+        return self.norm_f(hidden)

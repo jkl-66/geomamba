@@ -1,0 +1,45 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Data and large files
+data/
+*.h5
+dummy.h5
+dataset_files_list.txt
+
+# Logs and outputs
+lightning_logs/
+logs/
+results/
+*.log
+validation_output.txt
+
+# Checkpoints
+checkpoints*/
+
+# Project specific
+analysis_v5_final/
+visualizations*/
+extraTex/
+paper_neurips/
+references/
+slurm/
+.trae/
+=1.2.0
+
+# Misc
+.DS_Store
+*.swp
+.gemini/
+.agent/
+.agents/
+.trae/
+.vscode/
+.idea/
+
+# Reports (Keep README and essential docs only)
+Project_Architecture_Guide.md
+SUBMISSION_REPORT.md
+GeoMamba_Flow_Comprehensive_Analysis_Report.md
